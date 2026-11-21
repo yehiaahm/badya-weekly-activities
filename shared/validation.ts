@@ -4,8 +4,8 @@ import { isWorkingDay, WORKDAY_END, WORKDAY_START } from './calendar.ts';
 import { ACADEMIC_LEVELS, MAX_ACTIVITY_CAPACITY } from './constants.ts';
 import { ATTENDANCE_STATUSES, STORED_STATUSES } from './status.ts';
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const STUDENT_ID_RE = /^[A-Z0-9][A-Z0-9-]{2,19}$/;
+export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const STUDENT_ID_RE = /^[A-Z0-9][A-Z0-9-]{2,19}$/;
 const PHONE_RE = /^\+?\d{8,15}$/;
 
 export function normalizePhone(phone: string): string {
@@ -135,6 +135,14 @@ export const verifyCodeSchema = z.object({
   email: emailSchema,
   code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code'),
 });
+
+/** The emailed 6-digit PIN that confirms a student's booking. */
+export const confirmPinSchema = z.object({
+  requestId: z.string().trim().min(16).max(100),
+  code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit PIN from your email'),
+});
+
+export const resendPinSchema = z.object({ requestId: z.string().trim().min(16).max(100) });
 
 export const attendanceUpdateSchema = z.object({
   entries: z

@@ -22,14 +22,41 @@ export class StudentService {
    */
   resolveForReservation(details: StudentDetails, signedInStudentId: number | null): StudentRow {
     const now = timestamp(this.ctx);
-    const profile = {
-      name: details.fullName,
+    const existing = this.matchExisting(details, signedInStudentId);
+    if (existing) {
+      this.repo.updateProfile(existing, {
+        name: details.fullName,
+        major: details.major,
+        academicLevel: details.academicLevel,
+        phone: details.phone,
+        now,
+      });
+      return this.repo.findById(existing.id)!;
+    }
+
+    const existingUser = this.repo.findUserByEmail(details.email);
+    const userId =
+      existingUser?.id ?? this.repo.createUser({ name: details.fullName, email: details.email, role: 'student', now });
+    if (existingUser) this.ctx.db.run('UPDATE users SET name = ?, updated_at = ? WHERE id = ?', [details.fullName, now, userId]);
+
+    const id = this.repo.createStudent({
+      userId,
+      studentId: details.studentId,
       major: details.major,
       academicLevel: details.academicLevel,
       phone: details.phone,
+      email: details.email,
       now,
-    };
+    });
+    return this.repo.findById(id)!;
+  }
 
+  /**
+   * Read-only half of `resolveForReservation`: returns the existing student behind these
+   * details (null for a new student) and throws IDENTITY_MISMATCH when the Student ID and
+   * email belong to different records. Writes nothing.
+   */
+  matchExisting(details: StudentDetails, signedInStudentId: number | null): StudentRow | null {
     if (signedInStudentId !== null) {
       const self = this.repo.findById(signedInStudentId);
       if (self && (self.student_id !== details.studentId || self.email !== details.email)) {
@@ -48,8 +75,7 @@ export class StudentService {
           'This Student ID is already linked to a different university email. Use the email you registered with, or contact the Sports Office.',
         );
       }
-      this.repo.updateProfile(byStudentId, profile);
-      return this.repo.findById(byStudentId.id)!;
+      return byStudentId;
     }
 
     if (this.repo.findByEmail(details.email)) {
@@ -63,19 +89,6 @@ export class StudentService {
     if (existingUser && existingUser.role !== 'student') {
       throw conflict('IDENTITY_MISMATCH', 'This email belongs to a staff account and cannot be used for student reservations.');
     }
-    const userId =
-      existingUser?.id ?? this.repo.createUser({ name: details.fullName, email: details.email, role: 'student', now });
-    if (existingUser) this.ctx.db.run('UPDATE users SET name = ?, updated_at = ? WHERE id = ?', [details.fullName, now, userId]);
-
-    const id = this.repo.createStudent({
-      userId,
-      studentId: details.studentId,
-      major: details.major,
-      academicLevel: details.academicLevel,
-      phone: details.phone,
-      email: details.email,
-      now,
-    });
-    return this.repo.findById(id)!;
+    return null;
   }
 }

@@ -6,17 +6,20 @@ import type {
   ActivityReservationsResponse,
   AdminReservationDTO,
   MyReservationDTO,
+  PendingReservationDTO,
   ReservationConfirmationDTO,
 } from '../../../../shared/types.ts';
-import { studentDetailsSchema } from '../../../../shared/validation.ts';
+import { studentDetailsSchema, type StudentDetails } from '../../../../shared/validation.ts';
 import { localNow, timestamp, type AppContext } from '../../context.ts';
 import { isUniqueViolation } from '../../db/database.ts';
-import { conflict, notFound, parse } from '../../lib/errors.ts';
-import { reservationCode } from '../../lib/security.ts';
+import { AppError, badRequest, conflict, notFound, parse } from '../../lib/errors.ts';
+import { randomToken, reservationCode, safeEqual, sha256, sixDigitCode } from '../../lib/security.ts';
 import { csvFilename, textCell, toCsv } from '../../lib/csv.ts';
 import { buildXlsx } from '../../lib/xlsx.ts';
 import { toActivityDTO, toAdminActivityDTO } from '../activities/activities.mapper.ts';
 import { ActivityRepository } from '../activities/activities.repository.ts';
+import type { ActivityRow } from '../activities/activities.repository.ts';
+import { RosterService } from '../students/roster.service.ts';
 import type { StudentRow } from '../students/students.repository.ts';
 import { StudentService } from '../students/students.service.ts';
 import { RECORD_HEADERS, toRecord } from './reservation-records.ts';
@@ -24,8 +27,31 @@ import { ReservationRepository, type ReservationRow } from './reservations.repos
 import { SheetSync } from './sheet-sync.ts';
 
 export type ReserveOptions =
-  | { actor: 'student'; signedInStudentId: number | null }
+  /** `notify: false` skips the confirmation email (the student already got the PIN email for this booking). */
+  | { actor: 'student'; signedInStudentId: number | null; notify?: boolean }
   | { actor: 'admin'; adminUserId: number; overrideDeadline: boolean };
+
+/** How long an emailed booking PIN stays valid, wrong guesses allowed per PIN, and new PINs per booking. */
+export const PIN_TTL_MINUTES = 15;
+const MAX_PIN_ATTEMPTS = 5;
+const MAX_PIN_RESENDS = 3;
+
+export type StudentReserveResult =
+  | { kind: 'confirmed'; confirmation: ReservationConfirmationDTO }
+  | { kind: 'pending'; pending: PendingReservationDTO };
+
+interface PendingRow {
+  id: number;
+  token_hash: string;
+  activity_id: number;
+  email: string;
+  details: string;
+  code_hash: string;
+  attempts: number;
+  resends: number;
+  expires_at: string;
+  consumed_at: string | null;
+}
 
 function summary(row: ReservationRow) {
   return {
@@ -42,6 +68,7 @@ export class ReservationService {
   private readonly repo: ReservationRepository;
   private readonly activities: ActivityRepository;
   private readonly students: StudentService;
+  readonly roster: RosterService;
   /** Queue + sender that keeps the Google Sheet in step with reservations. */
   readonly sheet: SheetSync;
 
@@ -51,6 +78,7 @@ export class ReservationService {
     this.sheet = new SheetSync(ctx, this.repo);
     this.activities = new ActivityRepository(ctx.db);
     this.students = new StudentService(ctx);
+    this.roster = new RosterService(ctx);
   }
 
   /**
@@ -66,35 +94,9 @@ export class ReservationService {
     const isAdmin = options.actor === 'admin';
 
     const { reservationId, student } = this.ctx.db.transaction(() => {
-      const activity = this.activities.findById(activityId);
-      if (!activity || (activity.status === 'draft' && !isAdmin)) {
-        throw notFound('Activity not found.', 'ACTIVITY_NOT_FOUND');
-      }
-      const status = toActivityDTO(activity, localNow(this.ctx)).status;
-
-      if (status === 'draft') throw conflict('ACTIVITY_NOT_PUBLISHED', 'Publish this activity before registering students.');
-      if (status === 'cancelled') throw conflict(RESERVATION_BLOCKERS.cancelled.code, RESERVATION_BLOCKERS.cancelled.message);
-      if (status === 'completed') throw conflict(RESERVATION_BLOCKERS.completed.code, RESERVATION_BLOCKERS.completed.message);
-
+      const { activity, status } = this.openActivity(activityId, isAdmin);
       const student = this.students.resolveForReservation(details, isAdmin ? null : options.signedInStudentId);
-
-      if (this.repo.findActive(activityId, student.id)) {
-        throw conflict(
-          'ALREADY_REGISTERED',
-          isAdmin ? 'This student is already registered for this activity.' : 'You are already registered for this activity.',
-        );
-      }
-      if (status === 'registration_closed' && !(isAdmin && options.overrideDeadline)) {
-        throw conflict(
-          'REGISTRATION_CLOSED',
-          activity.status === 'registration_closed'
-            ? 'Registration Closed: registration for this activity has been closed.'
-            : `Registration Closed: registration ended ${formatDeadline(activity.registration_deadline)}.`,
-        );
-      }
-      if (this.repo.countConfirmed(activityId) >= activity.capacity) {
-        throw conflict('FULLY_BOOKED', `Fully Booked: all ${activity.capacity} seats are taken.`);
-      }
+      this.assertSeat(activity, status, student.id, isAdmin, isAdmin && options.overrideDeadline);
 
       try {
         const reservationId = this.repo.insert({
@@ -116,13 +118,97 @@ export class ReservationService {
     this.ctx.background(this.sheet.flush());
     const reservation = this.repo.findById(reservationId)!;
     const activity = toActivityDTO(this.activities.findById(activityId)!, localNow(this.ctx));
-    this.sendConfirmation(student, activity, reservation.code);
+    if (options.actor === 'admin' || options.notify !== false) this.sendConfirmation(student, activity, reservation.code);
 
     return {
       reservation: summary(reservation),
       activity,
       student: { name: student.name, studentId: student.student_id, email: student.email },
     };
+  }
+
+  // ------------------------------------------------------ student + email PIN
+
+  /**
+   * A student's booking form. The Student ID ↔ email pair is checked against the university
+   * list first. Then, unless the student already proved their email (signed in to "My Reservations")
+   * or the PIN step is switched off, every booking rule is checked and a 6-digit PIN is emailed:
+   * the seat is only reserved once the student types it in (`confirmPin`).
+   */
+  async requestReservation(activityId: number, input: unknown, signedInStudentId: number | null): Promise<StudentReserveResult> {
+    const details = parse(studentDetailsSchema(this.ctx.config.emailDomains), input);
+    this.roster.assertMatches(details.studentId, details.email);
+
+    if (!this.ctx.config.reservationEmailPin || signedInStudentId !== null) {
+      return { kind: 'confirmed', confirmation: this.reserve(activityId, details, { actor: 'student', signedInStudentId }) };
+    }
+
+    // Same checks as reserve(), without writing anything, so no PIN is sent for a booking that can't happen.
+    const { activity, status } = this.openActivity(activityId, false);
+    const existing = this.students.matchExisting(details, null);
+    this.assertSeat(activity, status, existing?.id ?? null, false, false);
+
+    const requestId = randomToken();
+    const tokenHash = sha256(requestId);
+    const code = sixDigitCode();
+    const now = this.ctx.clock.now();
+    const expiresAt = new Date(now.getTime() + PIN_TTL_MINUTES * 60_000).toISOString();
+    this.ctx.db.transaction(() => {
+      // Only the newest PIN for this student and activity works.
+      this.ctx.db.run(
+        'UPDATE pending_reservations SET consumed_at = ? WHERE email = ? AND activity_id = ? AND consumed_at IS NULL',
+        [now.toISOString(), details.email, activityId],
+      );
+      this.ctx.db.run(
+        `INSERT INTO pending_reservations (token_hash, activity_id, email, details, code_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [tokenHash, activityId, details.email, JSON.stringify(details), sha256(`${tokenHash}:${code}`), expiresAt, now.toISOString()],
+      );
+    });
+
+    await this.sendPin(details, toActivityDTO(activity, localNow(this.ctx)), code);
+    return { kind: 'pending', pending: this.pendingDTO(requestId, details.email, expiresAt, code) };
+  }
+
+  /** Turns a pending booking into a reservation once the emailed PIN is typed in correctly. */
+  confirmPin(requestId: string, code: string): ReservationConfirmationDTO {
+    const row = this.pendingRow(requestId);
+    if (row.attempts >= MAX_PIN_ATTEMPTS) {
+      throw badRequest('Too many incorrect attempts. Send a new PIN to your email.', { code: 'Too many attempts' }, 'CODE_LOCKED');
+    }
+    if (!safeEqual(row.code_hash, sha256(`${row.token_hash}:${code}`))) {
+      this.ctx.db.run('UPDATE pending_reservations SET attempts = attempts + 1 WHERE id = ?', [row.id]);
+      const left = MAX_PIN_ATTEMPTS - row.attempts - 1;
+      throw badRequest(
+        left > 0
+          ? `That PIN is not correct. ${left} attempt${left === 1 ? '' : 's'} left.`
+          : 'That PIN is not correct. Send a new PIN to your email.',
+        { code: 'Incorrect PIN' },
+        left > 0 ? 'CODE_INVALID' : 'CODE_LOCKED',
+      );
+    }
+    this.ctx.db.run('UPDATE pending_reservations SET consumed_at = ? WHERE id = ?', [timestamp(this.ctx), row.id]);
+    const details = JSON.parse(row.details) as StudentDetails;
+    // Every rule (seats, deadline, duplicates) is checked again: time has passed since the PIN was sent.
+    return this.reserve(row.activity_id, details, { actor: 'student', signedInStudentId: null, notify: false });
+  }
+
+  /** Emails a fresh PIN for the same booking (the old one stops working). */
+  async resendPin(requestId: string): Promise<PendingReservationDTO> {
+    const row = this.pendingRow(requestId, { allowExpired: true });
+    if (row.resends >= MAX_PIN_RESENDS) {
+      throw badRequest('Too many PINs requested for this booking. Please fill in the form again.', undefined, 'PIN_RESEND_LIMIT');
+    }
+    const activity = this.activities.findById(row.activity_id);
+    if (!activity) throw notFound('Activity not found.', 'ACTIVITY_NOT_FOUND');
+    const code = sixDigitCode();
+    const expiresAt = new Date(this.ctx.clock.now().getTime() + PIN_TTL_MINUTES * 60_000).toISOString();
+    this.ctx.db.run(
+      'UPDATE pending_reservations SET code_hash = ?, attempts = 0, resends = resends + 1, expires_at = ? WHERE id = ?',
+      [sha256(`${row.token_hash}:${code}`), expiresAt, row.id],
+    );
+    await this.sendPin(JSON.parse(row.details) as StudentDetails, toActivityDTO(activity, localNow(this.ctx)), code);
+    return this.pendingDTO(requestId, row.email, expiresAt, code);
   }
 
   /** Students may cancel their own reservation until the activity starts. */
@@ -224,6 +310,89 @@ export class ReservationService {
       reservation.activity_id,
       reservation.student_id,
     ]);
+  }
+
+  /** The activity, if it can be booked at all (drafts only by staff). */
+  private openActivity(activityId: number, isAdmin: boolean): { activity: ActivityRow; status: ActivityDTO['status'] } {
+    const activity = this.activities.findById(activityId);
+    if (!activity || (activity.status === 'draft' && !isAdmin)) {
+      throw notFound('Activity not found.', 'ACTIVITY_NOT_FOUND');
+    }
+    const status = toActivityDTO(activity, localNow(this.ctx)).status;
+    if (status === 'draft') throw conflict('ACTIVITY_NOT_PUBLISHED', 'Publish this activity before registering students.');
+    if (status === 'cancelled') throw conflict(RESERVATION_BLOCKERS.cancelled.code, RESERVATION_BLOCKERS.cancelled.message);
+    if (status === 'completed') throw conflict(RESERVATION_BLOCKERS.completed.code, RESERVATION_BLOCKERS.completed.message);
+    return { activity, status };
+  }
+
+  /** Duplicate booking, deadline and capacity. `studentId` is null for a student with no record yet. */
+  private assertSeat(
+    activity: ActivityRow,
+    status: ActivityDTO['status'],
+    studentId: number | null,
+    isAdmin: boolean,
+    overrideDeadline: boolean,
+  ) {
+    if (studentId !== null && this.repo.findActive(activity.id, studentId)) {
+      throw conflict(
+        'ALREADY_REGISTERED',
+        isAdmin ? 'This student is already registered for this activity.' : 'You are already registered for this activity.',
+      );
+    }
+    if (status === 'registration_closed' && !overrideDeadline) {
+      throw conflict(
+        'REGISTRATION_CLOSED',
+        activity.status === 'registration_closed'
+          ? 'Registration Closed: registration for this activity has been closed.'
+          : `Registration Closed: registration ended ${formatDeadline(activity.registration_deadline)}.`,
+      );
+    }
+    if (this.repo.countConfirmed(activity.id) >= activity.capacity) {
+      throw conflict('FULLY_BOOKED', `Fully Booked: all ${activity.capacity} seats are taken.`);
+    }
+  }
+
+  private pendingDTO(requestId: string, email: string, expiresAt: string, code: string): PendingReservationDTO {
+    return {
+      verification: { requestId, email, expiresAt, ...(this.ctx.config.exposeDevCodes ? { devCode: code } : {}) },
+    };
+  }
+
+  private pendingRow(requestId: string, options: { allowExpired?: boolean } = {}): PendingRow {
+    const row = this.ctx.db.get<PendingRow>('SELECT * FROM pending_reservations WHERE token_hash = ?', [sha256(requestId)]);
+    if (!row || row.consumed_at) {
+      throw badRequest('This booking request is no longer valid. Please fill in the form again.', undefined, 'PIN_REQUEST_INVALID');
+    }
+    if (!options.allowExpired && row.expires_at <= timestamp(this.ctx)) {
+      throw badRequest('This PIN has expired. Send a new PIN to your email.', { code: 'PIN expired' }, 'CODE_EXPIRED');
+    }
+    return row;
+  }
+
+  private async sendPin(details: StudentDetails, activity: ActivityDTO, code: string): Promise<void> {
+    const text = [
+      `Hi ${details.fullName},`,
+      '',
+      'To confirm your reservation, enter this PIN on the booking page:',
+      '',
+      `        ${code}`,
+      '',
+      `Activity:   ${activity.name}`,
+      `Date:       ${formatFullDate(activity.date)}`,
+      `Time:       ${formatTimeRange(activity.startTime, activity.endTime)}`,
+      `Location:   ${activity.location}`,
+      '',
+      `The PIN expires in ${PIN_TTL_MINUTES} minutes. Your seat is NOT reserved until you enter it.`,
+      "If you didn't try to book this activity, you can ignore this email.",
+      '',
+      'SAC Sports Hub – Sports Office',
+    ].join('\n');
+    try {
+      await this.ctx.mailer.send({ to: details.email, subject: `Your booking PIN: ${code} – ${activity.name}`, text });
+    } catch (error) {
+      this.ctx.log.error('Failed to send booking PIN', { error: String(error) });
+      throw new AppError(502, 'EMAIL_FAILED', "We couldn't send the PIN email right now. Please try again in a few minutes.");
+    }
   }
 
   private uniqueCode(): string {

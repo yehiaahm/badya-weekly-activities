@@ -94,6 +94,14 @@ export function adminRoutes(ctx: AppContext, services: Services): Hono<AppEnv> {
     return c.json({ students: services.students.search(q).map(toStudentProfile) });
   });
 
+  // -------------------------------------------- university student list
+  // Official Student ID ↔ email pairs. While the list is empty, the check on bookings is off.
+  router.get('/roster', (c) => c.json(services.reservations.roster.status()));
+
+  router.put('/roster', (c) => c.json(services.reservations.roster.replace(c.get('body'))));
+
+  router.delete('/roster', (c) => c.json(services.reservations.roster.clear()));
+
   // ---------------------------------------------------------- attendance
   router.get('/activities/:id/attendance', (c) => c.json(services.attendance.get(parseId(c.req.param('id')))));
 

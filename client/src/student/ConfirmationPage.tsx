@@ -70,7 +70,7 @@ export function ConfirmationPage() {
             <Mail size={20} />
             <div>
               <div className="alert-title">What happens next</div>
-              A confirmation has been sent to <strong>{student.email}</strong>. Please arrive 10 minutes early and show your
+              The activity details are in your email (<strong>{student.email}</strong>). Please arrive 10 minutes early and show your
               Reservation ID to the coach. If your plans change, cancel from My Reservations before the activity starts so
               another student can take your seat.
             </div>

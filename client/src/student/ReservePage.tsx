@@ -6,6 +6,7 @@ import {
   CircleCheck,
   Clock,
   Hourglass,
+  KeyRound,
   Lock,
   MapPin,
   Users,
@@ -14,12 +15,22 @@ import {
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDeadline, formatFullDate, formatTimeRange } from '@shared/format.ts';
-import type { ActivityDTO } from '@shared/types.ts';
+import type { ActivityDTO, PendingReservationDTO, ReservationConfirmationDTO } from '@shared/types.ts';
 import { fieldErrors, studentDetailsSchema, type StudentDetailsInput } from '@shared/validation.ts';
 import { ErrorState, LoadingState, SelectField, TextField } from '../components/ui.tsx';
 import { ApiError } from '../lib/api.ts';
 import { CategoryPill } from '../lib/categories.tsx';
-import { useConfig, useMyReservations, usePublicActivity, useReserve, useSession, useStudentLogout } from '../lib/queries.ts';
+import {
+  isPendingReservation,
+  useConfig,
+  useConfirmPin,
+  useMyReservations,
+  usePublicActivity,
+  useResendPin,
+  useReserve,
+  useSession,
+  useStudentLogout,
+} from '../lib/queries.ts';
 import { readJson, removeItem, STORAGE_KEYS, writeJson } from '../lib/storage.ts';
 import { browseLink } from './ActivityDetailPage.tsx';
 
@@ -38,6 +49,8 @@ const BLOCKER_TITLES: Record<string, string> = {
   ACTIVITY_CANCELLED: 'Activity cancelled',
   ACTIVITY_COMPLETED: 'Event ended',
   IDENTITY_MISMATCH: 'Please check your details',
+  STUDENT_RECORD_MISMATCH: 'Student ID or email is incorrect',
+  EMAIL_FAILED: 'Email not sent',
   RATE_LIMITED: 'Too many attempts',
 };
 
@@ -59,6 +72,8 @@ export function ReservePage() {
   const [remember, setRemember] = useState(() => readJson(STORAGE_KEYS.rememberedDetails) !== null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState<ApiError | null>(null);
+  /** Set once the server emailed a PIN: the form is replaced by the PIN step. */
+  const [verification, setVerification] = useState<PendingReservationDTO['verification'] | null>(null);
 
   // A verified student reserves as themselves: identity comes from their profile.
   useEffect(() => {
@@ -104,19 +119,31 @@ export function ReservePage() {
       return;
     }
     reserve.mutate(result.data, {
-      onSuccess: (confirmation) => {
+      onSuccess: (response) => {
         if (remember) writeJson(STORAGE_KEYS.rememberedDetails, values);
         else removeItem(STORAGE_KEYS.rememberedDetails);
-        writeJson(STORAGE_KEYS.lastConfirmation, confirmation, 'session');
-        writeJson(STORAGE_KEYS.lastEmail, confirmation.student.email, 'session');
-        navigate('/reservations/confirmed', { state: confirmation, replace: true });
+        if (isPendingReservation(response)) {
+          setVerification(response.verification);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        } else finish(response);
       },
-      onError: (error) => {
-        if (error instanceof ApiError && error.code === 'VALIDATION_ERROR') setErrors(error.fields);
-        else if (error instanceof ApiError) setServerError(error);
-        else setServerError(new ApiError(0, 'UNKNOWN', 'Something went wrong. Please try again.'));
-      },
+      onError: showError,
     });
+  };
+
+  const finish = (confirmation: ReservationConfirmationDTO) => {
+    writeJson(STORAGE_KEYS.lastConfirmation, confirmation, 'session');
+    writeJson(STORAGE_KEYS.lastEmail, confirmation.student.email, 'session');
+    navigate('/reservations/confirmed', { state: confirmation, replace: true });
+  };
+
+  const showError = (error: unknown) => {
+    if (error instanceof ApiError && error.code === 'VALIDATION_ERROR') setErrors(error.fields);
+    else if (error instanceof ApiError) {
+      // Wrong Student ID / email pair: highlight both fields, since we don't say which one is wrong.
+      if (error.code === 'STUDENT_RECORD_MISMATCH') setErrors(error.fields);
+      setServerError(error);
+    } else setServerError(new ApiError(0, 'UNKNOWN', 'Something went wrong. Please try again.'));
   };
 
   return (
@@ -163,6 +190,17 @@ export function ReservePage() {
                   My Reservations
                 </Link>
               }
+            />
+          ) : verification && !finalError ? (
+            <PinStep
+              activityId={activity.id}
+              verification={verification}
+              onVerification={setVerification}
+              onConfirmed={finish}
+              onBack={(error) => {
+                setVerification(null);
+                if (error) showError(error);
+              }}
             />
           ) : !activity.canReserve ? (
             <UnavailablePanel activity={activity} />
@@ -303,6 +341,11 @@ export function ReservePage() {
                   'Submit Reservation'
                 )}
               </button>
+              {!profile && (
+                <p className="muted" style={{ fontSize: '0.8rem', textAlign: 'center' }}>
+                  Next, we'll email a 6-digit PIN to your university email to confirm the reservation.
+                </p>
+              )}
               <p className="muted" style={{ fontSize: '0.8rem', textAlign: 'center' }}>
                 Can't make it after all? Cancel from My Reservations before the activity starts so someone else can take your seat.
               </p>
@@ -311,6 +354,131 @@ export function ReservePage() {
         </section>
       </div>
     </div>
+  );
+}
+
+const PIN_ERRORS_THAT_END_THE_REQUEST = new Set(['PIN_REQUEST_INVALID', 'PIN_RESEND_LIMIT', ...FINAL_CODES]);
+const RESEND_COOLDOWN_SECONDS = 30;
+
+/** Step 2 of a booking: the student types the 6-digit PIN that was emailed to their university address. */
+function PinStep({
+  activityId,
+  verification,
+  onVerification,
+  onConfirmed,
+  onBack,
+}: {
+  activityId: number;
+  verification: PendingReservationDTO['verification'];
+  onVerification: (next: PendingReservationDTO['verification']) => void;
+  onConfirmed: (confirmation: ReservationConfirmationDTO) => void;
+  onBack: (error?: unknown) => void;
+}) {
+  const confirm = useConfirmPin(activityId);
+  const resend = useResendPin();
+  const [code, setCode] = useState('');
+  const [error, setError] = useState<string | undefined>();
+  const [notice, setNotice] = useState<string | undefined>();
+  const [cooldown, setCooldown] = useState(RESEND_COOLDOWN_SECONDS);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = window.setTimeout(() => setCooldown((value) => value - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
+
+  const handle = (err: unknown) => {
+    if (err instanceof ApiError && PIN_ERRORS_THAT_END_THE_REQUEST.has(err.code)) onBack(err);
+    else setError(err instanceof ApiError ? err.message : 'Something went wrong. Please try again.');
+  };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!/^\d{6}$/.test(code)) {
+      setError('Enter the 6-digit PIN from your email.');
+      return;
+    }
+    setError(undefined);
+    confirm.mutate({ requestId: verification.requestId, code }, { onSuccess: onConfirmed, onError: handle });
+  };
+
+  const sendAgain = () => {
+    setError(undefined);
+    resend.mutate(verification.requestId, {
+      onSuccess: (result) => {
+        onVerification(result.verification);
+        setCode('');
+        setCooldown(RESEND_COOLDOWN_SECONDS);
+        setNotice(`A new PIN was sent to ${result.verification.email}. The old one no longer works.`);
+      },
+      onError: handle,
+    });
+  };
+
+  return (
+    <form className="stack pin-step" onSubmit={submit} noValidate>
+      <span className="blocker-icon" style={{ background: 'var(--brand-50)', color: 'var(--brand-700)' }} aria-hidden>
+        <KeyRound size={28} />
+      </span>
+      <div>
+        <h1>Check your email</h1>
+        <p className="muted" style={{ marginTop: 6 }}>
+          We sent a 6-digit PIN to <strong>{verification.email}</strong>. Enter it below to confirm your reservation.
+        </p>
+      </div>
+      <div className="alert alert-warning" role="note">
+        <Hourglass size={20} />
+        <div>
+          <div className="alert-title">Your seat is not reserved yet</div>
+          The PIN expires in 15 minutes. Can't find the email? Check your Junk / Spam folder.
+        </div>
+      </div>
+      {notice && (
+        <div className="alert alert-success" role="status">
+          <CircleCheck size={20} />
+          <div>{notice}</div>
+        </div>
+      )}
+      {verification.devCode && (
+        <div className="dev-code">
+          <span>
+            Development mode — your PIN is <span className="mono">{verification.devCode}</span>
+          </span>
+          <button type="button" className="btn btn-sm" onClick={() => setCode(verification.devCode!)}>
+            Use PIN
+          </button>
+        </div>
+      )}
+      <TextField
+        id="field-pin"
+        label="6-digit PIN"
+        className="code-field"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        autoFocus
+        maxLength={6}
+        value={code}
+        onChange={(e) => {
+          setCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+          setError(undefined);
+        }}
+        error={error}
+        required
+        style={{ fontFamily: 'var(--font-mono)', fontSize: '1.4rem', letterSpacing: '0.4em', textAlign: 'center' }}
+      />
+      <button type="submit" className="btn btn-primary btn-lg btn-block" disabled={confirm.isPending}>
+        {confirm.isPending && <span className="spinner" aria-hidden />} Confirm Reservation
+      </button>
+      <div className="pin-actions">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onBack()}>
+          <ArrowLeft size={15} /> Change my details
+        </button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={sendAgain} disabled={cooldown > 0 || resend.isPending}>
+          {resend.isPending && <span className="spinner" aria-hidden />}
+          {cooldown > 0 ? `Send a new PIN (${cooldown}s)` : 'Send a new PIN'}
+        </button>
+      </div>
+    </form>
   );
 }
 

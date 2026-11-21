@@ -3,8 +3,10 @@ import type {
   ActivityDTO,
   ActivityListResponse,
   MyReservationDTO,
+  PendingReservationDTO,
   PublicConfig,
   ReservationConfirmationDTO,
+  ReserveResponse,
   SessionUser,
   StudentProfileDTO,
 } from '@shared/types.ts';
@@ -80,13 +82,37 @@ export function usePublicActivity(id: number) {
 export function useReserve(activityId: number) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (details: StudentDetailsInput) =>
-      api.post<ReservationConfirmationDTO>(`/activities/${activityId}/reservations`, details),
+    /** Either the confirmation, or (202) a PIN was emailed and must be confirmed with useConfirmPin. */
+    mutationFn: (details: StudentDetailsInput) => api.post<ReserveResponse>(`/activities/${activityId}/reservations`, details),
     onSettled: () => {
       void client.invalidateQueries({ queryKey: ['activities'] });
       void client.invalidateQueries({ queryKey: keys.activity(activityId) });
       void client.invalidateQueries({ queryKey: keys.myReservations });
     },
+  });
+}
+
+export function isPendingReservation(result: ReserveResponse): result is PendingReservationDTO {
+  return 'verification' in result;
+}
+
+/** Confirms a booking with the PIN from the email. The server also signs the student in. */
+export function useConfirmPin(activityId: number) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { requestId: string; code: string }) => api.post<ReservationConfirmationDTO>('/reservations/confirm', body),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: keys.session });
+      void client.invalidateQueries({ queryKey: ['activities'] });
+      void client.invalidateQueries({ queryKey: keys.activity(activityId) });
+      void client.invalidateQueries({ queryKey: keys.myReservations });
+    },
+  });
+}
+
+export function useResendPin() {
+  return useMutation({
+    mutationFn: (requestId: string) => api.post<PendingReservationDTO>('/reservations/resend-pin', { requestId }),
   });
 }
 

@@ -1190,3 +1190,16 @@
   gap: 8px;
   margin-top: 12px;
 }
+
+/* ------------------------------------------------ booking PIN (step 2) */
+.pin-step {
+  max-width: 460px;
+  margin: 0 auto;
+}
+
+.pin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}

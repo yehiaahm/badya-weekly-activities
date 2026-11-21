@@ -73,6 +73,9 @@ export class AuthService {
     const now = timestamp(this.ctx);
     this.ctx.db.run('DELETE FROM sessions WHERE expires_at <= ?', [now]);
     this.ctx.db.run('DELETE FROM login_codes WHERE expires_at <= ?', [now]);
+    // A day of grace, so "Send a new PIN" still works for a booking whose PIN just expired.
+    const dayAgo = new Date(this.ctx.clock.now().getTime() - 86_400_000).toISOString();
+    this.ctx.db.run('DELETE FROM pending_reservations WHERE expires_at <= ?', [dayAgo]);
   }
 
   private issueSession(userId: number, name: string, email: string, role: SessionRole): IssuedSession {
@@ -173,6 +176,12 @@ export class AuthService {
       .catch((error: unknown) => this.ctx.log.error('Failed to send sign-in code', { error: String(error) }));
 
     return this.ctx.config.exposeDevCodes ? { devCode: code } : {};
+  }
+
+  /** Opens a "My Reservations" session for a student who just proved their email (booking PIN). */
+  signInStudent(email: string): IssuedSession | null {
+    const student = this.students.findByEmail(email);
+    return student ? this.issueSession(student.user_id, student.name, student.email, 'student') : null;
   }
 
   verifyStudentCode(email: string, code: string): IssuedSession {

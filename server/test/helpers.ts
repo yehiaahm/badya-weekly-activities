@@ -113,7 +113,7 @@ export class HttpClient {
 }
 
 /** Boots the real Express app on a random port with an in-memory database. */
-export async function startTestApp(localNow = '2026-09-28T09:00') {
+export async function startTestApp(localNow = '2026-09-28T09:00', options: { emailPin?: boolean } = {}) {
   const db = new NodeDatabase(':memory:');
   migrate(db);
   const clock = new TestClock(localNow);
@@ -137,6 +137,8 @@ export async function startTestApp(localNow = '2026-09-28T09:00') {
       registrationLeadHours: 24,
       emailDomains: ['badyauni.edu.eg'],
       exposeDevCodes: true,
+      // Most tests book in one step; the email-PIN tests switch it on.
+      reservationEmailPin: options.emailPin ?? false,
       cookieSecure: false,
       trustProxy: false,
     },

@@ -8,6 +8,7 @@ import {
   LogOut,
   Menu,
   Ticket,
+  UserCheck,
   type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
@@ -25,6 +26,7 @@ const NAV: { to: string; label: string; icon: LucideIcon; end?: boolean; match?:
   { to: '/admin/reservations', label: 'Reservations', icon: Ticket, match: /^\/admin\/activities\/\d+\/reservations/ },
   { to: '/admin/attendance', label: 'Attendance', icon: ClipboardCheck, match: /^\/admin\/activities\/\d+\/attendance/ },
   { to: '/admin/reports', label: 'Reports', icon: ChartColumn },
+  { to: '/admin/students', label: 'Student List', icon: UserCheck },
 ];
 
 export function AdminLayout() {

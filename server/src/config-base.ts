@@ -54,6 +54,8 @@ export function buildConfig(env: Env) {
     featuredEvent: bool('FEATURED_EVENT', false),
     /** Development convenience: return one-time sign-in codes in the API response. Never on in production. */
     exposeDevCodes: !isProduction && bool('EXPOSE_DEV_CODES', true),
+    /** Students confirm each booking with a 6-digit PIN emailed to them (proves the email is theirs). */
+    reservationEmailPin: bool('RESERVATION_EMAIL_PIN', true),
     adminSessionDays: int('ADMIN_SESSION_DAYS', 7),
     studentSessionDays: int('STUDENT_SESSION_DAYS', 30),
     bootstrapAdmin: {

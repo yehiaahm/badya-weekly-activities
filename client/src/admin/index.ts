@@ -11,3 +11,4 @@ export { CalendarPage } from './pages/CalendarPage.tsx';
 export { DashboardPage } from './pages/DashboardPage.tsx';
 export { ReportsPage } from './pages/ReportsPage.tsx';
 export { ReservationsIndexPage } from './pages/ReservationsIndexPage.tsx';
+export { StudentListPage } from './pages/StudentListPage.tsx';

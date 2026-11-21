@@ -22,6 +22,8 @@ export type AppEnv = { Variables: AppVariables };
 export type AppContextHono = Context<AppEnv>;
 
 const MAX_BODY_BYTES = 100 * 1024;
+/** The university student list upload (staff only) can hold thousands of rows. */
+const MAX_ROSTER_BODY_BYTES = 4 * 1024 * 1024;
 
 /** Resolves the staff and student sessions (separate cookies, so both can coexist in one browser). */
 export function sessionMiddleware(auth: AuthService): MiddlewareHandler<AppEnv> {
@@ -59,7 +61,8 @@ export const jsonBody: MiddlewareHandler<AppEnv> = async (c, next) => {
     const type = (c.req.header('content-type') ?? '').toLowerCase();
     if (!type.startsWith('application/json')) throw badRequest('Requests must be sent as JSON.', undefined, 'UNSUPPORTED_MEDIA_TYPE');
     const text = await c.req.text();
-    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) throw new AppError(413, 'PAYLOAD_TOO_LARGE', 'The request is too large.');
+    const limit = c.req.path === '/api/admin/roster' && c.get('admin') ? MAX_ROSTER_BODY_BYTES : MAX_BODY_BYTES;
+    if (new TextEncoder().encode(text).length > limit) throw new AppError(413, 'PAYLOAD_TOO_LARGE', 'The request is too large.');
     try {
       c.set('body', text ? JSON.parse(text) : undefined);
     } catch {

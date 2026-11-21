@@ -13,7 +13,8 @@ Admin creates the monthly calendar → publishes activities → students browse 
 **Students** (`/`, mobile-first, no account needed to reserve)
 - **Weekly Activities**: pick a month, step through the weeks, filter by sport or "Open only". Each card shows the activity, date, time, location, available seats and registration status. The page refreshes itself every 30 seconds, so a card switches to **Fully Booked** or **Registration Closed** without a reload.
 - **Activity details**, then **Reserve Your Spot**: the form has the activity details already filled in (name, date, time, location) and asks for Full Name, Student ID, Major, Academic Level, Phone Number and University Email.
-- **Reservation Confirmed ✓**: shows the student, activity, date, time, location and a Reservation ID (e.g. `BDY-7K3M9Q`). The student can add it to their calendar (.ics), and a confirmation email is sent.
+- **Email PIN**: after the form, a 6-digit PIN is emailed to the university address and the seat is only reserved once the student types it in (15 minutes, 5 tries, up to 3 new PINs). This proves the email is theirs. Confirming also signs them in to My Reservations, so their next booking from that browser needs no PIN. Turn the step off with `RESERVATION_EMAIL_PIN=false` (for example if the daily email quota runs out).
+- **Reservation Confirmed ✓**: shows the student, activity, date, time, location and a Reservation ID (e.g. `BDY-7K3M9Q`). The student can add it to their calendar (.ics), and the details are in the PIN email (bookings without a PIN get a confirmation email).
 - **My Reservations**: protected by a one-time code sent to the student's university email. Students see their upcoming and past reservations and their attendance, and can cancel until the activity starts.
 
 **Sports Office admin** (`/admin`)
@@ -23,11 +24,14 @@ Admin creates the monthly calendar → publishes activities → students browse 
 - **Reservations**: for each activity, the capacity, registered and available seats, the deadline and the status. The student table can be searched and filtered, and from it staff can cancel a reservation, add a student manually (with an optional deadline override) or export to CSV.
 - **Attendance**: mark each registered student Present or Absent, or use "Mark all present" or "Mark remaining absent".
 - **Reports**: total activities, reservations, available seats, attendance and absences; most-reserved activities; reservations by sport; low registration (under 30%); activities that filled up. Filter by month, activity, sport or date, and export to CSV.
+- **Student List**: upload the university's Excel (.xlsx) or CSV file of Student IDs and emails (English or Arabic headers; extra columns are ignored). The page previews what it found before saving. While a list is uploaded, a student booking with an ID and email that don't match the same row is refused. With no list, the check is off.
 
 ## Business rules: all enforced on the server
 
 | Rule | Where |
 |---|---|
+| Student ID and email must match the university student list (when one is uploaded); the error never says which of the two is wrong | `RosterService.assertMatches` |
+| The booking email must be confirmed with the emailed PIN | `ReservationService.requestReservation` / `confirmPin` |
 | One active reservation per student per activity | `ReservationService.reserve` + partial unique index `ux_reservations_active` |
 | Never exceed capacity (applies to staff too) | `ReservationService.reserve`, inside a `BEGIN IMMEDIATE` transaction |
 | No reservations after the registration deadline (staff may override explicitly) | `ReservationService.reserve` |
@@ -73,7 +77,7 @@ To test on a phone on the same network, run `npm run dev:client -- --host` and o
 |---|---|
 | `npm run dev` | API (auto-restarts on changes) and Vite dev server |
 | `npm run seed` | Load demo data. Refuses to run in production |
-| `npm test` | 35 automated tests: calendar rules and the HTTP API |
+| `npm test` | 47 automated tests: calendar rules and the HTTP API |
 | `npm run typecheck` | TypeScript checks for the server and the client |
 | `npm run build` | Type-check, then build the client into `dist/client` |
 | `npm start` | Production server: serves the API and the built client on one port |

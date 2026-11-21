@@ -11,9 +11,11 @@ import type {
   LookupsDTO,
   ReportResponse,
   ReservationConfirmationDTO,
+  RosterStatusDTO,
   SessionUser,
   StudentProfileDTO,
 } from '@shared/types.ts';
+import type { RosterEntry } from '@shared/roster.ts';
 import type { StudentDetailsInput } from '@shared/validation.ts';
 import type { AttendanceStatus } from '@shared/status.ts';
 import { api, query } from '../lib/api.ts';
@@ -48,6 +50,7 @@ export const adminKeys = {
   attendance: (id: number) => ['admin', 'attendance', id] as const,
   report: (filters: ReportFilters) => ['admin', 'report', filters] as const,
   lookups: ['admin', 'lookups'] as const,
+  roster: ['admin', 'roster'] as const,
 };
 
 /** Admin screens refresh on their own too, so reservations made by students show up live. */
@@ -237,5 +240,30 @@ export function useRecordAttendance(activityId: number) {
     },
     onSuccess: (data) => client.setQueryData(adminKeys.attendance(activityId), data),
     onSettled: invalidate,
+  });
+}
+
+// ------------------------------------------------- university student list
+
+export function useRoster() {
+  return useQuery({
+    queryKey: adminKeys.roster,
+    queryFn: () => api.get<RosterStatusDTO>('/admin/roster'),
+  });
+}
+
+export function useReplaceRoster() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (entries: RosterEntry[]) => api.put<RosterStatusDTO>('/admin/roster', { entries }),
+    onSuccess: (data) => client.setQueryData(adminKeys.roster, data),
+  });
+}
+
+export function useClearRoster() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.delete<RosterStatusDTO>('/admin/roster'),
+    onSuccess: (data) => client.setQueryData(adminKeys.roster, data),
   });
 }

@@ -1002,3 +1002,47 @@ a.list-item:hover {
     display: none;
   }
 }
+
+/* ------------------------------------------------------- student list */
+.roster-status {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.roster-status > div {
+  flex: 1 1 240px;
+}
+
+.roster-status h2 {
+  font-size: 1.05rem;
+}
+
+.roster-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--warning-bg);
+  color: var(--warning);
+  flex: none;
+}
+
+.roster-icon.is-on {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.roster-issues {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+
+.roster-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}

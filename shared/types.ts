@@ -80,6 +80,27 @@ export interface ReservationConfirmationDTO {
   student: { name: string; studentId: string; email: string };
 }
 
+/** Returned (HTTP 202) when a booking waits for the 6-digit PIN emailed to the student. */
+export interface PendingReservationDTO {
+  verification: {
+    /** Opaque id the browser sends back with the PIN. */
+    requestId: string;
+    email: string;
+    expiresAt: string;
+    /** Development only: the PIN itself, so no mail setup is needed. */
+    devCode?: string;
+  };
+}
+
+export type ReserveResponse = ReservationConfirmationDTO | PendingReservationDTO;
+
+export interface RosterStatusDTO {
+  /** Students on the uploaded list; 0 means the Student ID ↔ email check is off. */
+  count: number;
+  importedAt: string | null;
+  active: boolean;
+}
+
 export interface MyReservationDTO extends ReservationSummaryDTO {
   activity: ActivityDTO;
   attendance: AttendanceStatus | null;

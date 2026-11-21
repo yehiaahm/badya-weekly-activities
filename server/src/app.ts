@@ -32,8 +32,9 @@ export function createApp(ctx: AppContext) {
   const api = new Hono<AppEnv>();
   api.use('*', noStore);
   api.use('*', clientIpMiddleware(ctx.config));
-  api.use('*', jsonBody);
+  // Sessions first: the body size limit depends on who is asking (see jsonBody).
   api.use('*', sessionMiddleware(services.auth));
+  api.use('*', jsonBody);
   api.get('/health', (c) => c.json({ status: 'ok' }));
   api.route('/auth', authRoutes(ctx, services));
   api.route('/me', studentRoutes(services));
